@@ -2,6 +2,8 @@
   "name": "duqv",
   "version": "0.1.0",
   "private": true,
+  "license": "MIT",
+  "author": "PieWei",
   "description": "度曲 DuQV - 本地格式转换器（Tauri 无边框原生窗口）",
   "scripts": {
     "tauri": "tauri",

@@ -1,0 +1,7 @@
+# 文本文件按各平台习惯处理换行；二进制文件一律不做换行转换
+* text=auto
+
+*.png binary
+*.ico binary
+*.exe binary
+*.lock binary

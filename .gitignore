@@ -1,0 +1,33 @@
+# ---- 编译缓存（可超过 1 GB，随时可重建）----
+src-tauri/target/
+
+# ---- 二进制成品（体积大，不入库）----
+# DuQV.exe   由 src-tauri 编译生成，见 构建指南.md
+# ffmpeg.exe 转码引擎，与 DuQV.exe 放在同一目录即可
+/DuQV.exe
+/duqv.exe
+/ffmpeg.exe
+/ffprobe.exe
+/ffplay.exe
+
+# ---- 运行期数据：各人电脑各自保存，不上传 ----
+# data\  设置与日志（settings.json / server.log）
+# cache\ 转换临时文件
+/data/
+/cache/
+/backup/
+
+# ---- 依赖 ----
+node_modules/
+
+# ---- 已废弃的旧 SEA 版源码，不入库（本机文件删除后去掉这两行）----
+/src/launcher.js
+/src/sea-config.json
+
+# ---- Tauri 构建时自动生成 ----
+src-tauri/gen/schemas/
+
+# ---- 系统文件 ----
+Thumbs.db
+desktop.ini
+.DS_Store

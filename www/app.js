@@ -44,8 +44,10 @@ const state = {
   files: [], selected: { image:'png', video:'mp4', audio:'mp3', subtitle:'srt' },
   activeCat: 'image',           // 当前选中的分类标签
   caps: {},                 // id -> 是否可用
+  ready: false,              // 是否有可用的 FFmpeg
   settings: { onboarded: false, theme: 'light', formats: null },
-  running: false            // 是否有一批转换正在进行
+  running: false,           // 是否有一批转换正在进行
+  engine: null              // 转码引擎状态（/api/engine）
 };
 
 const $ = (id) => document.getElementById(id);
@@ -143,6 +145,9 @@ function renderFormats(){
   g.appendChild(grid);
 }
 function updateOptions(){
+  const items=['qualityOpt','bgOpt','resizeOpt'];
+  // 没有 FFmpeg 时不能转换，选项全部隐藏（右栏只留提示）
+  if(!state.ready){ items.forEach(id=>$(id).style.display='none'); return; }
   // 只有图片分类显示质量/背景/尺寸选项
   const isImg = state.activeCat === 'image';
   $('qualityOpt').style.display = isImg ? '' : 'none';
@@ -407,6 +412,134 @@ async function saveSettings(){
   try { await fetch('/api/settings', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(state.settings) }); } catch(e){}
 }
 
+/* ---------- 转码引擎（FFmpeg 自动获取） ----------
+ * 后端启动时先找度曲目录自带的 ffmpeg.exe，再找系统里已有的，都没有才需要下载。
+ * 这里负责：标题栏上的引擎状态、引擎弹窗（当前用的哪个 / 重新查找 / 下载进度）。 */
+const SOURCE_LABEL = { bundled: '自带', system: '本机已有', none: '未找到' };
+let engineDlSource = 'gyan';   // 弹窗里选中的下载源
+let enginePoll = null;         // 进度轮询定时器（只在下载进行中或重新查找时跑）
+let engineOpen = false;
+let engineWasActive = false;   // 上次轮询时下载是否在进行（用来发现"刚刚结束"）
+function esc(s){ return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+// "ffmpeg version 9.0.1-essentials_build-www.gyan.dev …" → "9.0.1"
+function shortVersion(v){
+  const m = /ffmpeg version (\S+)/.exec(v || '');
+  return m ? m[1].replace(/-?(essentials|full|minimal|shared)_build.*$/, '').replace(/-git-[0-9a-f]+/, '') : '';
+}
+async function loadEngine(){
+  try { state.engine = await (await fetch('/api/engine')).json(); }
+  catch(e){ state.engine = null; }
+}
+function renderEngineBadge(){
+  const b=$('ffmpegBadge'), e=state.engine;
+  if(!e){ b.textContent='未连接本地服务'; b.className='ffmpeg-badge miss'; return; }
+  if(!e.scanned){ b.textContent='检查引擎中…'; b.className='ffmpeg-badge'; return; }
+  if(e.path){
+    b.textContent='FFmpeg '+shortVersion(e.version)+' · '+SOURCE_LABEL[e.source];
+    b.className='ffmpeg-badge ok';
+    b.title=(e.version||'')+'\n'+e.path+'\n点击管理转码引擎';
+  } else {
+    b.textContent='未找到 FFmpeg · 点击下载';
+    b.className='ffmpeg-badge miss';
+    b.title='本机没有可用的 FFmpeg，点击下载';
+  }
+}
+function renderNoEngine(){
+  // 只有"查过了、确实没有"才显示提示（启动探测还没完成时不闪一下）
+  const miss = !!(state.engine && state.engine.scanned && !state.engine.path);
+  $('noEngine').style.display = miss ? '' : 'none';
+  // 没有引擎时"转换选项"下面是空的，标题也一并收起
+  const optTitle = document.querySelector('.opt-title');
+  if(optTitle) optTitle.style.display = miss ? 'none' : '';
+}
+function openEngine(){ engineOpen=true; $('engineOverlay').classList.add('show'); renderEngineModal(); startEnginePoll(); }
+function closeEngine(){ engineOpen=false; $('engineOverlay').classList.remove('show'); }
+function renderEngineModal(){
+  const e=state.engine; if(!e) return;
+  const dl=e.dl||{}, cur=$('engineCur'), active=!!dl.active;
+  if(!e.scanned && !active){ cur.className='engine-cur'; cur.textContent='正在检查本机的 FFmpeg …'; }
+  else if(e.path){
+    cur.className='engine-cur';
+    cur.innerHTML='<div><span class="ec-k">当前使用</span><b>'+esc(shortVersion(e.version))+'</b> <span class="tag-src">'+SOURCE_LABEL[e.source]+'</span></div><div class="ec-path">'+esc(e.path)+'</div>';
+  } else {
+    cur.className='engine-cur miss';
+    cur.textContent='本机没有可用的 FFmpeg。下载一次即可（约 35 MB），也可以自己把 ffmpeg.exe 放到 DuQV.exe 同目录。';
+  }
+  // 下载源（静态，只建一次）
+  const box=$('engineSources');
+  if(!box.dataset.built && e.sources){
+    e.sources.forEach(s=>{
+      const l=document.createElement('label'); l.className='engine-src'+(s.id===engineDlSource?' on':'');
+      l.innerHTML='<input type="radio" name="engineSrc" value="'+esc(s.id)+'"'+(s.id===engineDlSource?' checked':'')+'><span class="nm">'+esc(s.name)+'</span><span class="sz">'+esc(s.size)+'</span>';
+      l.querySelector('input').onchange=()=>{ engineDlSource=s.id; box.querySelectorAll('.engine-src').forEach(x=>x.classList.toggle('on', x.querySelector('input').value===s.id)); };
+      box.appendChild(l);
+    });
+    box.dataset.built='1';
+  }
+  $('engineDownload').disabled = active;
+  $('engineDownload').textContent = active ? '下载中…' : '下载并安装';
+  $('engineRescan').disabled = active;
+  $('engineCancel').style.display = active ? '' : 'none';
+  const total=dl.total||0, got=dl.received||0;
+  const showProg = active || ['完成','失败','已取消'].includes(dl.stage);
+  $('engineProg').style.display = showProg ? '' : 'none';
+  if(showProg){
+    $('engineFill').style.width = total ? Math.min(100, got/total*100)+'%' : (active?'4%':'0%');
+    $('engineTxt').className='progress-txt'+(dl.stage==='失败'?' err':'');
+    let t = dl.stage || '';
+    if(total||got) t += '　'+humanSize(got)+(total?' / '+humanSize(total):'');
+    if(total&&got&&active) t += '　'+Math.round(got/total*100)+'%';
+    if(dl.error) t += '\n'+dl.error;
+    $('engineTxt').textContent = t;
+  }
+}
+function startEnginePoll(){
+  if(enginePoll) return;
+  const tick = async () => {
+    let dl;
+    try { dl = await (await fetch('/api/engine/progress')).json(); } catch(e){ enginePoll=setTimeout(tick,1500); return; }
+    if(state.engine) state.engine.dl = dl;
+    if(engineWasActive && !dl.active){
+      // 下载刚刚结束：刷新引擎状态；装好了就重新取格式能力
+      await loadEngine(); renderEngineBadge(); renderNoEngine();
+      if(dl.stage==='完成') await engineReadyRefresh();
+    }
+    engineWasActive = !!dl.active;
+    const scanning = state.engine && !state.engine.scanned;
+    if(scanning && !dl.active){ await loadEngine(); renderEngineBadge(); renderNoEngine(); }
+    if(engineOpen) renderEngineModal();
+    // 只在下载进行中 / 正在重新查找时继续轮询
+    if(dl.active || (state.engine && !state.engine.scanned)) enginePoll=setTimeout(tick,600); else enginePoll=null;
+  };
+  enginePoll=setTimeout(tick,60);
+}
+// 引擎刚就绪（下载完成或重新查找找到了）：重新取格式能力，必要时接着弹首次向导
+async function engineReadyRefresh(){
+  try {
+    const caps = await (await fetch('/api/capabilities')).json();
+    state.caps = caps.caps || {};
+    state.ready = caps.ready !== false;
+    renderFormats(); updateOptions(); updateHint(); renderNoEngine();
+    if(!state.settings.onboarded && state.ready){ closeEngine(); openWizard(); }
+  } catch(e){}
+}
+async function engineDownload(){
+  const btn=$('engineDownload'); btn.disabled=true;
+  let r, j;
+  try {
+    r=await fetch('/api/engine/download?source='+encodeURIComponent(engineDlSource), { method:'POST' });
+    j=await r.json();
+  } catch(e){ j={}; r={ok:false}; }
+  if(!r.ok){ alert((j&&j.error)||'无法开始下载'); btn.disabled=false; return; }
+  engineWasActive=false;
+  startEnginePoll();
+}
+async function engineScan(){
+  if(state.engine) state.engine.scanned=false;
+  try { await fetch('/api/engine/scan', { method:'POST' }); } catch(e){}
+  startEnginePoll();
+}
+
 /* ---------- 状态加载 ---------- */
 async function loadStatus(){
   try {
@@ -416,17 +549,21 @@ async function loadStatus(){
       (await fetch('/api/settings')).json()
     ]);
     state.caps = caps.caps || {};
+    state.ready = caps.ready !== false;   // 没有可用 FFmpeg 时为 false：格式列表为空，提示下载
     state.settings = Object.assign({ onboarded:false, theme:'light', formats:null }, settings);
-    $('ffmpegBadge').textContent = st.ffmpeg ? 'FFmpeg 引擎就绪' : 'FFmpeg 未找到';
-    $('ffmpegBadge').className = 'ffmpeg-badge ' + (st.ffmpeg ? 'ok' : 'miss');
     $('rcSwitch').classList.toggle('on', st.rightclick);
     $('rcState').textContent = st.rightclick ? '开' : '关';
     applyTheme(state.settings.theme);
-    renderFormats(); updateOptions(); updateHint();
-    if (!state.settings.onboarded) openWizard();
+    renderFormats(); updateOptions(); updateHint(); renderNoEngine();
+    // 首次向导要等引擎就绪再弹（否则没有格式可勾）；引擎没就绪则弹引擎面板引导下载
+    if (!state.settings.onboarded && state.ready) openWizard();
   } catch(e){
     $('ffmpegBadge').textContent = '未连接本地服务';
   }
+  await loadEngine();
+  renderEngineBadge(); renderNoEngine();
+  if (state.engine && !state.engine.scanned) startEnginePoll();
+  if (!state.ready) openEngine();
 }
 async function toggleRightClick(){
   const target = !$('rcSwitch').classList.contains('on');
@@ -477,43 +614,27 @@ async function runLimited(items, limit, fn){
   }));
 }
 
-/* ---------- 窗口控制（无边框标题栏按钮） ---------- */
+/* ---------- 标题栏（无边框窗口：一行，左边 logo，右边窗口按钮） ---------- */
 function winAction(action){
   return fetch('/api/window?action='+action).catch(()=>{});
 }
-function initTitlebar(){
-  // 仅 Tauri 无边框环境显示自定义标题栏（通过 URL 参数 shell=tauri 识别）
-  const tb = document.getElementById('titlebar');
+function initHeader(){
   const isTauri = new URLSearchParams(location.search).get('shell') === 'tauri';
-  if (!isTauri) { if(tb) tb.style.display='none'; return; }
-  document.getElementById('tbMin').onclick=()=>winAction('minimize');
-  document.getElementById('tbMax').onclick=()=>winAction('toggle_maximize');
-  document.getElementById('tbClose').onclick=()=>winAction('close');
-  // 拖拽兜底：data-tauri-drag-region + -webkit-app-region 之外，
-  // 手动监听 mousedown 调 startDragging（对远程 URL 也稳定生效）
-  tb.addEventListener('mousedown', (e)=>{
-    if (e.target.closest && e.target.closest('.tb-btn')) return; // 按钮不拖
-    if (e.button === 0) {
-      // 优先走 __TAURI__（若已注入），否则走本地 HTTP API
-      try {
-        if (window.__TAURI__ && window.__TAURI__.window) {
-          window.__TAURI__.window.getCurrentWindow().startDragging();
-          return;
-        }
-      } catch(err) {}
-      winAction('drag');
-    }
-  });
-  // 双击标题栏最大化/还原（按钮区域除外）
-  tb.addEventListener('dblclick', (e)=>{
-    if (e.target.closest && e.target.closest('.tb-btn')) return;
-    winAction('toggle_maximize');
-  });
+  const hd = $('appHeader');
+  if (!isTauri) { $('winControls').style.display='none'; document.body.classList.add('notauri'); return; }
+  $('tbMin').onclick=()=>winAction('minimize');
+  $('tbMax').onclick=()=>winAction('toggle_maximize');
+  $('tbClose').onclick=()=>winAction('close');
+  // 按住标题栏空白处拖动窗口；按钮、开关上按下不触发
+  const onControl = (e)=> e.target.closest && e.target.closest('button, .rc-switch, .ffmpeg-badge, input, select, label');
+  hd.addEventListener('mousedown', (e)=>{ if (e.button === 0 && !onControl(e)) winAction('drag'); });
+  // 双击标题栏最大化 / 还原
+  hd.addEventListener('dblclick', (e)=>{ if (!onControl(e)) winAction('toggle_maximize'); });
 }
 
 /* ---------- 初始化 ---------- */
 function init(){
-  initTitlebar();
+  initHeader();
   const drop=$('drop');
   $('pickBtn').onclick=()=>$('fileInput').click();
   drop.onclick=(e)=>{ if(e.target.closest && e.target.closest('button')) return; $('fileInput').click(); };
@@ -563,6 +684,14 @@ function init(){
   $('wizardAll').onclick=()=>{ Object.keys(wizardChoices).forEach(k=>wizardChoices[k]=true); renderWizard(); };
   $('wizardNone').onclick=()=>{ Object.keys(wizardChoices).forEach(k=>wizardChoices[k]=false); renderWizard(); };
   $('wizardDone').onclick=finishWizard;
+
+  // 转码引擎弹窗
+  $('ffmpegBadge').onclick=openEngine;
+  $('engineClose').onclick=closeEngine;
+  $('engineDone').onclick=closeEngine;
+  $('engineDownload').onclick=engineDownload;
+  $('engineCancel').onclick=()=>{ fetch('/api/engine/cancel', { method:'POST' }).catch(()=>{}); };
+  $('engineRescan').onclick=engineScan;
 
   window.addEventListener('beforeunload',()=>{state.files.forEach(f=>f.url&&URL.revokeObjectURL(f.url));});
   renderFiles();

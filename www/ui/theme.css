@@ -64,18 +64,34 @@ body {
   -webkit-font-smoothing: antialiased; transition: background .3s ease, color .3s ease;
 }
 
-/* ---------- 自定义标题栏（无边框窗口） ---------- */
-.titlebar {
-  position: fixed; top: 0; left: 0; right: 0; height: 40px; z-index: 999;
-  display: flex; align-items: center; justify-content: space-between;
-  background: var(--card); border-bottom: 1px solid var(--border);
-  user-select: none; cursor: default;
-  -webkit-app-region: drag; app-region: drag;
+/* ---------- 页面骨架：一行标题栏 + 左右两栏，整页不滚动 ---------- */
+html, body { height: 100%; overflow: hidden; }
+.app { height: 100vh; display: flex; flex-direction: column; }
+header {
+  height: 46px; flex-shrink: 0; display: flex; align-items: center; justify-content: space-between;
+  padding-left: 14px; user-select: none; cursor: default;
 }
-.titlebar-inner { display: flex; align-items: center; gap: 8px; padding-left: 12px; }
-.titlebar-logo { width: 22px; height: 22px; border-radius: 6px; }
-.titlebar-title { font-size: 13px; font-weight: 600; color: var(--text-2); letter-spacing: .5px; }
-.titlebar-controls { display: flex; height: 100%; -webkit-app-region: no-drag; app-region: no-drag; }
+.brand { display: flex; align-items: center; gap: 8px; }
+.brand .logo { width: 22px; height: 22px; border-radius: 6px; pointer-events: none; }
+.brand-name { font-size: 14px; font-weight: 700; letter-spacing: .5px; }
+.header-right { display: flex; align-items: center; gap: 10px; height: 100%; }
+body.notauri header { padding-right: 14px; }
+
+/* 主体：左栏（导入 / 文件列表）与右栏（输出格式 / 转换选项）并排。
+   页面本身永不滚动；文件多时只在左栏的列表里滚动，右栏内容超高时在卡片内滚动。 */
+.main {
+  flex: 1; min-height: 0; display: flex; gap: 16px;
+  width: 100%; max-width: 1240px; margin: 0 auto; padding: 0 16px 16px;
+}
+.main .card { margin-bottom: 0; }
+.col-left, .col-right { min-height: 0; min-width: 0; display: flex; flex-direction: column; }
+.col-left { flex: 11; }
+.col-right { flex: 10; overflow-y: auto; }
+.card-title .count { color: var(--text-3); font-weight: 400; font-size: 13px; }
+.card-title.opt-title { margin-top: 6px; }
+
+/* 窗口按钮（无边框窗口自绘，仅 Tauri 环境显示） */
+.win-controls { display: flex; height: 100%; margin-left: 4px; -webkit-app-region: no-drag; app-region: no-drag; }
 .tb-btn {
   width: 46px; height: 100%; border: none; background: transparent; color: var(--text-3);
   display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
@@ -83,16 +99,15 @@ body {
 }
 .tb-btn:hover { background: var(--fill); color: var(--text); }
 .tb-btn.tb-close:hover { background: var(--danger); color: #fff; }
-.wrap { max-width: 1080px; margin: 0 auto; padding: 64px 20px 70px; }
 
+/* 细滚动条：只出现在列表内部，不贴边、不抢眼 */
+* { scrollbar-width: thin; scrollbar-color: var(--border) transparent; }
+*::-webkit-scrollbar { width: 6px; height: 6px; }
+*::-webkit-scrollbar-track { background: transparent; }
+*::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
+*::-webkit-scrollbar-thumb:hover { background: var(--text-3); }
 
-header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; margin-bottom: 22px; }
-.brand { display: flex; align-items: center; gap: 12px; }
-.brand .logo { width: 44px; height: 44px; border-radius: 12px; }
-.brand h1 { font-size: 22px; font-weight: 700; letter-spacing: -.5px; }
-.brand p { font-size: 12px; color: var(--text-2); }
-.header-right { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
-.ffmpeg-badge { font-size: 12px; padding: 4px 12px; border-radius: 999px; font-weight: 500; }
+.ffmpeg-badge { font-size: 12px; padding: 4px 12px; border-radius: 999px; font-weight: 500; cursor: pointer; white-space: nowrap; }
 .ffmpeg-badge.ok { background: var(--success-bg); color: var(--success-text); }
 .ffmpeg-badge.miss { background: var(--danger-bg); color: var(--danger-text); }
 .icon-btn {
@@ -125,6 +140,8 @@ header { display: flex; align-items: center; justify-content: space-between; fle
   display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px;
   background: var(--fill); padding: 4px; border-radius: 12px; width: fit-content;
 }
+/* 没有任何格式时（没有可用引擎）不留一个空壳 */
+.cat-tabs:empty { display: none; }
 .cat-tab {
   padding: 7px 18px; border-radius: 9px; cursor: pointer; font-size: 13px; font-weight: 600;
   color: var(--text-2); transition: all .18s ease; user-select: none; white-space: nowrap;
@@ -132,7 +149,11 @@ header { display: flex; align-items: center; justify-content: space-between; fle
 .cat-tab:hover { color: var(--text); }
 .cat-tab.active { background: var(--card); color: var(--primary); box-shadow: 0 1px 3px rgba(16,24,40,.12); }
 
-#drop { border: 2px dashed var(--border); border-radius: var(--radius); padding: 34px 20px; text-align: center; cursor: pointer; transition: all .2s ease; background: var(--card); }
+/* 导入区：撑满左栏，内容居中 */
+#drop {
+  border: 2px dashed var(--border); border-radius: var(--radius); padding: 24px 20px; text-align: center; cursor: pointer; transition: all .2s ease; background: var(--card);
+  flex: 1; min-height: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+}
 #drop:hover, #drop.drag { border-color: var(--primary); background: var(--primary-soft); transform: scale(1.005); }
 #drop .icon { font-size: 38px; margin-bottom: 6px; }
 #drop .main { font-size: 16px; font-weight: 600; }
@@ -142,7 +163,7 @@ header { display: flex; align-items: center; justify-content: space-between; fle
 .hint-format { margin-top: 12px; font-size: 12px; color: var(--text-3); }
 
 .group-label { font-size: 12px; color: var(--text-2); font-weight: 600; margin: 4px 0 8px; }
-.format-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); gap: 10px; margin-bottom: 16px; }
+.format-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(100px, 1fr)); gap: 10px; margin-bottom: 16px; }
 .fmt {
   border: 1.5px solid var(--border); border-radius: 12px; padding: 12px 10px; cursor: pointer;
   text-align: center; transition: all .18s ease; background: var(--card); position: relative;
@@ -154,8 +175,9 @@ header { display: flex; align-items: center; justify-content: space-between; fle
 .fmt .name { font-size: 11px; color: var(--text-2); margin-top: 1px; }
 .fmt .tag { position: absolute; top: 6px; right: 6px; font-size: 9px; padding: 1px 5px; border-radius: 5px; background: var(--fill); color: var(--text-3); }
 
-.opts { display: flex; flex-wrap: wrap; gap: 18px; }
-.opt { flex: 1; min-width: 170px; }
+/* 转换选项：在右栏里竖着排（宽度有限，横排会挤） */
+.opts { display: flex; flex-direction: column; gap: 14px; }
+.opt { flex: none; }
 .opt label { display: block; font-size: 12px; color: var(--text-2); margin-bottom: 6px; font-weight: 500; }
 .opt input[type=number], .opt input[type=color] { width: 100%; padding: 9px 12px; border: 1px solid var(--border); border-radius: 8px; font-size: 14px; background: var(--card); color: var(--text); }
 .opt input[type=color] { padding: 3px; height: 40px; cursor: pointer; }
@@ -191,8 +213,10 @@ header { display: flex; align-items: center; justify-content: space-between; fle
 
 /* ---------- 导入区「原位」变文件列表（#listWrap） ---------- */
 /* 文件拖入后：#drop 隐藏，#listWrap 在同一张卡片里显示 —— 列表 / 继续添加条 / 操作按钮 / 进度条 */
-#listWrap { display: flex; flex-direction: column; gap: 12px; }
-#listWrap #fileList { max-height: 380px; overflow-y: auto; padding-right: 2px; }
+/* #listWrap 撑满左栏；#fileList 占掉按钮之外的全部高度，文件多时只在它内部滚动 */
+#listWrap { display: flex; flex-direction: column; gap: 12px; flex: 1; min-height: 0; }
+#listWrap #fileList { flex: 1; min-height: 0; overflow-y: auto; padding-right: 2px; }
+#listWrap .actions .btn-primary { flex: 1; }
 #dropMini {
   display: flex; align-items: center; justify-content: center; gap: 8px;
   border: 1.5px dashed var(--border); border-radius: 10px; padding: 9px 14px;
@@ -216,10 +240,13 @@ header { display: flex; align-items: center; justify-content: space-between; fle
 .progress-fill { height: 100%; width: 0%; background: linear-gradient(90deg, var(--accent-1), var(--accent-2)); border-radius: 999px; transition: width .3s ease; }
 .progress-txt { font-size: 12px; color: var(--text-2); margin-top: 6px; }
 
-footer { text-align: center; color: var(--text-3); font-size: 12px; margin-top: 26px; }
-footer .privacy { color: var(--success); font-weight: 500; }
+/* ---------- 右栏提示：没有可用的 FFmpeg ---------- */
+.no-engine {
+  margin-top: 4px; padding: 14px 16px; border-radius: 10px; font-size: 13px; line-height: 1.7;
+  color: var(--danger-text); background: var(--danger-bg);
+}
 
-/* ---------- 弹窗（设置页 / 首次向导） ---------- */
+/* ---------- 弹窗（设置页 / 转码引擎 / 首次向导） ---------- */
 .overlay {
   position: fixed; inset: 0; background: rgba(0,0,0,.4); z-index: 100;
   display: flex; align-items: center; justify-content: center; padding: 20px;
@@ -227,10 +254,12 @@ footer .privacy { color: var(--success); font-weight: 500; }
 }
 .overlay.show { opacity: 1; pointer-events: auto; }
 .modal {
+  position: relative;   /* 右上角关闭按钮的定位基准 */
   background: var(--card); border: 1px solid var(--border); border-radius: 18px;
-  box-shadow: var(--shadow); width: 100%; max-width: 640px; max-height: 86vh; overflow: auto;
+  box-shadow: var(--shadow); width: 100%; max-width: 640px; max-height: 90vh; overflow: auto;
   padding: 24px; transform: translateY(16px) scale(.98); transition: transform .25s cubic-bezier(.3,1.2,.4,1);
 }
+.modal-sm { max-width: 540px; }
 .overlay.show .modal { transform: translateY(0) scale(1); }
 .modal h2 { font-size: 18px; font-weight: 700; margin-bottom: 4px; }
 .modal .sub { font-size: 13px; color: var(--text-2); margin-bottom: 18px; }
@@ -262,7 +291,25 @@ footer .privacy { color: var(--success); font-weight: 500; }
 .theme-opt .sw.light { background: #f6f6fb; }
 .theme-opt .sw.dark { background: #12121c; }
 
+/* ---------- 转码引擎弹窗 ---------- */
+.engine-cur { font-size: 13px; line-height: 1.7; padding: 12px 14px; border-radius: 10px; background: var(--fill); margin-bottom: 4px; }
+.engine-cur.miss { background: var(--danger-bg); color: var(--danger-text); }
+.engine-cur .ec-k { color: var(--text-2); margin-right: 6px; }
+.engine-cur .ec-path { font-size: 11px; color: var(--text-3); word-break: break-all; font-family: ui-monospace, Menlo, monospace; }
+.tag-src { display: inline-block; font-size: 11px; padding: 1px 8px; border-radius: 999px; background: var(--success-bg); color: var(--success-text); }
+.engine-sources { display: flex; flex-direction: column; gap: 8px; margin-bottom: 16px; }
+.engine-src { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border: 1.5px solid var(--border); border-radius: 10px; cursor: pointer; transition: all .15s; }
+.engine-src:hover { border-color: var(--primary-border); }
+.engine-src.on { border-color: var(--primary); background: var(--primary-soft); }
+.engine-src input { accent-color: var(--primary); }
+.engine-src .nm { font-size: 13px; font-weight: 600; }
+.engine-src .sz { margin-left: auto; font-size: 12px; color: var(--text-3); }
+.engine-actions { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+.engine-actions .btn-ghost { padding: 10px 16px; }
+.engine-prog { margin-top: 16px; }
+.engine-prog .progress-bar { height: 10px; }
+.engine-prog .progress-txt { white-space: pre-wrap; line-height: 1.6; }
+.engine-prog .err { color: var(--danger); }
+
 @keyframes popIn { from { opacity: 0; transform: translateY(6px) scale(.98); } to { opacity: 1; transform: none; } }
 @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
-
-@media (max-width: 600px) { .opts { flex-direction: column; gap: 12px; } .format-grid { grid-template-columns: repeat(3,1fr); } }

@@ -13,8 +13,14 @@
 //   GET  /api/jobs          批量查询任务状态（tokens=逗号分隔）
 //   GET  /api/discard       丢弃未开始的任务（列表里移除文件时调用）
 //   GET  /api/events        事件长轮询（since=已领取序号）：其它实例转交来的文件从这里下发给前端
+//   GET  /api/engine        转码引擎状态：当前用的哪个 ffmpeg、来源、版本、候选列表、下载进度
+//   POST /api/engine/download  下载 FFmpeg（source=gyan|btbn，默认 gyan；失败自动换另一个源）
+//   GET  /api/engine/progress 下载进度（前端定时轮询）
+//   POST /api/engine/cancel    取消下载
+//   POST /api/engine/scan      重新查找本机的 FFmpeg
 //   其他 -> 静态文件 www/
-// 另含：单实例锁（acquire_single_instance）、右键菜单注册表、子进程隐藏命令行窗口
+// 另含：FFmpeg 自动获取（自带 → 系统已有的 → 下载）、单实例锁（acquire_single_instance）、
+//       右键菜单注册表、子进程隐藏命令行窗口
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
@@ -73,12 +79,17 @@ fn hide_console(_cmd: &mut TokioCommand) {}
 fn run_reg(args: &[&str]) -> bool {
     let mut cmd = std::process::Command::new("reg");
     cmd.args(args).stdout(Stdio::null()).stderr(Stdio::null());
+    hide_console_std(&mut cmd);
+    cmd.status().map(|s| s.success()).unwrap_or(false)
+}
+
+/// 同 hide_console()，用于同步的 std::process::Command（reg / tar / powershell / 校验用 ffmpeg）
+fn hide_console_std(cmd: &mut std::process::Command) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    cmd.status().map(|s| s.success()).unwrap_or(false)
 }
 
 // ---------------------------------------------------------------
@@ -138,7 +149,10 @@ fn get_target(id: &str) -> Option<&'static Target> {
 pub struct AppState {
     pub root: PathBuf,
     pub www: PathBuf,
-    pub ffmpeg: PathBuf,
+    /// 转码引擎：当前使用的 ffmpeg.exe 及其来源（找不到时 path=None，由前端提示下载）
+    pub ffmpeg: Mutex<Engine>,
+    /// FFmpeg 下载进度（下载在独立线程里跑，这里只做短暂的同步读写）
+    pub dl: std::sync::Mutex<DlProgress>,
     pub data_dir: PathBuf,
     pub cache_dir: PathBuf,
     pub settings_file: PathBuf,
@@ -160,6 +174,42 @@ pub struct AppState {
 pub struct EventLog {
     pub list: Vec<(String, Value)>,
     pub base: u64,
+}
+
+/// 转码引擎的当前状态
+#[derive(Clone, Default)]
+pub struct Engine {
+    /// 当前使用的 ffmpeg.exe；None = 没找到
+    pub path: Option<PathBuf>,
+    /// bundled=度曲目录自带（含下载的） / system=系统里已有的 / none=未找到
+    pub source: String,
+    /// `ffmpeg -version` 输出的第一行
+    pub version: String,
+    /// 探测到的候选（自带在前），供引擎面板展示
+    pub candidates: Vec<Candidate>,
+    /// 首次探测是否已完成
+    pub scanned: bool,
+}
+
+/// 一个候选的 ffmpeg.exe
+#[derive(Clone)]
+pub struct Candidate {
+    pub path: PathBuf,
+    pub source: &'static str,
+}
+
+/// FFmpeg 下载进度（下载在独立线程里跑，这里只做短暂的同步读写）
+#[derive(Default)]
+pub struct DlProgress {
+    pub active: bool,
+    /// 当前在用的下载源 id（gyan / btbn）
+    pub source: String,
+    /// 阶段文案：准备中 / 连接中 / 正在下载 / 解压中 / 校验中 / 完成 / 失败 / 已取消
+    pub stage: String,
+    pub received: u64,
+    pub total: u64,
+    pub error: Option<String>,
+    pub cancel: Arc<AtomicBool>,
 }
 
 impl AppState {
@@ -203,6 +253,11 @@ impl AppState {
             let _ = w.set_focus();
         }
     }
+
+    /// 当前使用的 ffmpeg.exe；没有可用引擎时为 None
+    async fn ffmpeg_path(&self) -> Option<PathBuf> {
+        self.ffmpeg.lock().await.path.clone()
+    }
 }
 
 impl AppState {
@@ -222,17 +277,20 @@ impl AppState {
         let data_dir = root.join("data");
         let cache_dir = root.join("cache");
         let settings_file = data_dir.join("settings.json");
-        let ffmpeg = root.join("ffmpeg.exe");
         let _ = std::fs::create_dir_all(&data_dir);
         let _ = std::fs::create_dir_all(&cache_dir);
         clean_stale_cache(&cache_dir);
+        // 上次替换 ffmpeg 时若旧文件被占用，会留下 ffmpeg.exe.old；现在进程已重启，可以清掉
+        let _ = std::fs::remove_file(root.join("ffmpeg.exe.old"));
         // 并发数 = CPU 逻辑核数，上限 4（音视频编码多为单线程，并发几乎线性提速）
         let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
         let concurrency = cores.clamp(1, MAX_PARALLEL as usize);
+        let candidates = find_ffmpeg_candidates(&root);
         Self {
             root,
             www,
-            ffmpeg,
+            ffmpeg: Mutex::new(Engine { candidates, ..Default::default() }),
+            dl: std::sync::Mutex::new(DlProgress::default()),
             data_dir,
             cache_dir,
             settings_file,
@@ -289,8 +347,13 @@ impl Job {
         if self.started.load(Ordering::Relaxed) { "run" } else { "pending" }
     }
 
-    fn is_running(&self) -> bool {
+    /// 正在转码中（已开始且还没有结果 / 报错）。
+    /// 注意不能只看 started：它是"已开始"的意思，转完也不会复位，
+    /// 否则转码过一次之后"下载引擎"会一直被当成"有文件正在转换"而拒绝（409）。
+    async fn is_running(&self) -> bool {
         self.started.load(Ordering::Relaxed)
+            && self.result.lock().await.is_none()
+            && self.error.lock().await.is_none()
     }
 }
 
@@ -402,17 +465,41 @@ async fn run_capture(ffmpeg: &Path, extra: &[&str]) -> String {
     }
 }
 
-async fn detect_caps(state: &Arc<AppState>) {
-    let ffmpeg = state.ffmpeg.clone();
-    let enc = run_capture(&ffmpeg, &["-encoders"]).await;
-    let mux = run_capture(&ffmpeg, &["-muxers"]).await;
-    let enc_names = parse_names(&enc);
-    let mux_names = parse_names(&mux);
+/// 按 ffmpeg 的 -encoders / -muxers 输出，判断各目标格式能否转换
+fn compute_caps(enc_names: &HashSet<String>, mux_names: &HashSet<String>) -> HashMap<String, bool> {
     let mut caps = HashMap::new();
     for (id, t) in IMAGE_TARGETS.iter().chain(MEDIA_TARGETS.iter()).chain(SUBTITLE_TARGETS.iter()) {
         let ok_enc = t.req_enc.iter().all(|n| enc_names.contains(*n));
         let ok_mux = t.req_mux.iter().all(|n| mux_names.contains(*n));
         caps.insert(id.to_string(), ok_enc && ok_mux);
+    }
+    caps
+}
+
+/// 探测转码引擎：按候选顺序（自带 → 系统已有的）逐个试跑，第一个能跑且有编码器的胜出。
+/// 启动时、手动"重新查找"、下载完成后各调用一次；结束后唤醒在 /api/capabilities 上等待的请求。
+async fn init_engine(state: &Arc<AppState>) {
+    let candidates = state.ffmpeg.lock().await.candidates.clone();
+    let mut chosen: Option<(PathBuf, &'static str, String)> = None;
+    let mut caps = HashMap::new();
+    for c in &candidates {
+        let ver = run_capture(&c.path, &["-version"]).await;
+        let enc = run_capture(&c.path, &["-encoders"]).await;
+        let mux = run_capture(&c.path, &["-muxers"]).await;
+        let enc_names = parse_names(&enc);
+        // 跑不起来、或是个缺编码器的残缺版 → 换下一个候选
+        if ver.is_empty() || enc_names.is_empty() { continue; }
+        caps = compute_caps(&enc_names, &parse_names(&mux));
+        chosen = Some((c.path.clone(), c.source, ver.lines().next().unwrap_or("").trim().to_string()));
+        break;
+    }
+    {
+        let mut e = state.ffmpeg.lock().await;
+        match chosen {
+            Some((p, s, v)) => { e.path = Some(p); e.source = s.to_string(); e.version = v; }
+            None => { e.path = None; e.source = "none".into(); e.version.clear(); }
+        }
+        e.scanned = true;
     }
     *state.caps.lock().await = caps;
     state.caps_done.notify_waiters();
@@ -422,7 +509,8 @@ fn clean_stale_cache(cache_dir: &Path) {
     if let Ok(entries) = std::fs::read_dir(cache_dir) {
         for e in entries.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
-            if name.starts_with("fmtconv-") {
+            // fmtconv-* = 上次没来得及清的转换临时目录；ffmpeg-dl.* = 上次没下完的 FFmpeg 安装包
+            if name.starts_with("fmtconv-") || name.starts_with("ffmpeg-dl.") {
                 let _ = std::fs::remove_dir_all(e.path());
             }
         }
@@ -592,6 +680,10 @@ async fn run_single(state: &Arc<AppState>, job: &Arc<Job>, target_id: &str, opts
         return false;
     };
     let output = job.dir.join(format!("output.{}", t.ext));
+    let Some(ffmpeg) = state.ffmpeg_path().await else {
+        set_error(job, "没有可用的 FFmpeg，请先在「引擎」里下载").await;
+        return false;
+    };
     let mut args = vec!["-y".to_string(), "-i".into(), job.input.to_string_lossy().into_owned(), "-progress".into(), "pipe:1".into(), "-nostats".into()];
     if t.kind == "image" {
         args.extend(image_output_args(0, target_id, t, opts));
@@ -600,7 +692,7 @@ async fn run_single(state: &Arc<AppState>, job: &Arc<Job>, target_id: &str, opts
     }
     args.push(output.to_string_lossy().into_owned());
 
-    let (code, stderr) = spawn_ffmpeg(&state.ffmpeg, &args, Some(job.clone())).await;
+    let (code, stderr) = spawn_ffmpeg(&ffmpeg, &args, Some(job.clone())).await;
     let ok = code == 0 && output.exists();
     if ok {
         set_result(job, output).await;
@@ -619,6 +711,10 @@ async fn run_image_batch(state: Arc<AppState>, items: Vec<BatchItem>) {
         for it in &items { set_error(&it.job, "未知目标格式").await; }
         return;
     };
+    let Some(ffmpeg) = state.ffmpeg_path().await else {
+        for it in &items { set_error(&it.job, "没有可用的 FFmpeg，请先在「引擎」里下载").await; }
+        return;
+    };
     for chunk in items.chunks(IMAGE_BATCH_CHUNK) {
         let outs: Vec<PathBuf> = chunk.iter().map(|it| it.job.dir.join(format!("output.{}", t.ext))).collect();
         let mut args = vec!["-y".to_string()];
@@ -632,7 +728,7 @@ async fn run_image_batch(state: Arc<AppState>, items: Vec<BatchItem>) {
         }
         // 只有整批退出码为 0 才算全部成功。个别文件失败（如损坏图、ICO 超过 256x256）时
         // ffmpeg 可能留下只有几字节的残缺输出文件，不能仅凭"文件存在"判断成功。
-        let (code, _stderr) = spawn_ffmpeg(&state.ffmpeg, &args, None).await;
+        let (code, _stderr) = spawn_ffmpeg(&ffmpeg, &args, None).await;
         let all_ok = code == 0 && outs.iter().all(|o| o.exists());
 
         for (it, out) in chunk.iter().zip(&outs) {
@@ -658,7 +754,7 @@ fn json_res(code: StatusCode, v: Value) -> Response {
 }
 
 async fn api_status(State(state): State<St>) -> Response {
-    let ffmpeg_ok = state.ffmpeg.exists();
+    let ffmpeg_ok = state.ffmpeg.lock().await.path.is_some();
     json_res(StatusCode::OK, json!({
         "ok": true, "app": APP_NAME,
         "ffmpeg": ffmpeg_ok,
@@ -667,12 +763,18 @@ async fn api_status(State(state): State<St>) -> Response {
 }
 
 async fn api_caps(State(state): State<St>) -> Response {
-    // 等待能力检测完成（通常 <1s）
-    let notified = state.caps_done.notified();
-    let done = !state.caps.lock().await.is_empty();
-    if !done { notified.await; }
+    // 等引擎探测完成（通常 <1s，最多等 3 秒）。没有可用引擎时 caps 为空、ready=false，前端据此提示下载，
+    // 下载完成后前端会重新请求。每轮等待都新建句柄并先 enable（Notified 是 fused 的，见 /api/events 处的说明）。
+    loop {
+        let notified = state.caps_done.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let scanned = state.ffmpeg.lock().await.scanned;
+        if scanned || tokio::time::timeout(Duration::from_secs(3), &mut notified).await.is_ok() { break; }
+    }
     let caps = state.caps.lock().await.clone();
-    json_res(StatusCode::OK, json!({ "caps": caps }))
+    let ready = state.ffmpeg.lock().await.path.is_some();
+    json_res(StatusCode::OK, json!({ "caps": caps, "ready": ready }))
 }
 
 async fn api_settings(State(state): State<St>, req: Request) -> Response {
@@ -885,7 +987,7 @@ async fn api_start(State(state): State<St>, axum::Json(req): axum::Json<StartReq
         };
         let Some(job) = job else { missing.push(it.token); continue; };
         // 已开始或已有结果的任务不重复启动
-        if job.is_running() || job.result.lock().await.is_some() || job.error.lock().await.is_some() {
+        if job.started.load(Ordering::Relaxed) || job.result.lock().await.is_some() || job.error.lock().await.is_some() {
             continue;
         }
         let Some(t) = get_target(&it.target) else { missing.push(it.token); continue; };
@@ -990,6 +1092,76 @@ async fn api_convert(State(state): State<St>, Query(q): Query<HashMap<String, St
         run_single(&state2, &job, &target2, &opts).await;
     });
     json_res(StatusCode::OK, json!({ "token": token }))
+}
+
+// ---------------------------------------------------------------
+// 转码引擎接口
+// ---------------------------------------------------------------
+async fn api_engine(State(state): State<St>) -> Response {
+    let e = state.ffmpeg.lock().await.clone();
+    let dl = state.dl.lock().map(|d| dl_snapshot(&d)).unwrap_or_else(|_| json!({ "active": false, "stage": "" }));
+    json_res(StatusCode::OK, json!({
+        "path": e.path,
+        "source": e.source,
+        "version": e.version,
+        "scanned": e.scanned,
+        "candidates": e.candidates.iter().map(|c| json!({ "path": c.path, "source": c.source })).collect::<Vec<_>>(),
+        "dl": dl,
+        "sources": SOURCES.iter().map(|s| json!({ "id": s.id, "name": s.name, "size": s.size })).collect::<Vec<_>>(),
+    }))
+}
+
+/// 开始下载 FFmpeg。转码进行中不允许：替换 ffmpeg.exe 会因文件被占用而失败。
+async fn api_engine_download(State(state): State<St>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let prefer = q.get("source").cloned().unwrap_or_else(|| "gyan".into());
+    if !SOURCES.iter().any(|s| s.id == prefer) {
+        return json_res(StatusCode::BAD_REQUEST, json!({ "error": format!("未知下载源: {prefer}") }));
+    }
+        let mut running = false;
+        for j in state.jobs.lock().await.values() {
+            if j.is_running().await { running = true; break; }
+        }
+    if running {
+        return json_res(StatusCode::CONFLICT, json!({ "error": "有文件正在转换，请等转换结束后再下载" }));
+    }
+    {
+        let mut d = match state.dl.lock() {
+            Ok(d) => d,
+            Err(_) => return json_res(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": "下载状态不可用" })),
+        };
+        if d.active {
+            return json_res(StatusCode::CONFLICT, json!({ "error": "已有下载正在进行" }));
+        }
+        *d = DlProgress { active: true, source: prefer.clone(), stage: "准备中".into(), ..Default::default() };
+    }
+    let st = state.clone();
+    let prefer2 = prefer.clone();
+    std::thread::spawn(move || run_download(st, prefer2));
+    json_res(StatusCode::OK, json!({ "ok": true, "source": prefer }))
+}
+
+async fn api_engine_progress(State(state): State<St>) -> Response {
+    let v = state.dl.lock().map(|d| dl_snapshot(&d)).unwrap_or_else(|_| json!({ "active": false }));
+    json_res(StatusCode::OK, v)
+}
+
+async fn api_engine_cancel(State(state): State<St>) -> Response {
+    if let Ok(d) = state.dl.lock() {
+        d.cancel.store(true, Ordering::Relaxed);
+    }
+    json_res(StatusCode::OK, json!({ "ok": true }))
+}
+
+/// 重新查找本机的 FFmpeg（用户手动装了 ffmpeg 后点"重新查找"）
+async fn api_engine_scan(State(state): State<St>) -> Response {
+    {
+        let mut e = state.ffmpeg.lock().await;
+        e.candidates = find_ffmpeg_candidates(&state.root);
+        e.scanned = false;
+    }
+    let st = state.clone();
+    tauri::async_runtime::spawn(async move { init_engine(&st).await; });
+    json_res(StatusCode::OK, json!({ "ok": true }))
 }
 
 // 窗口控制（替代 __TAURI__，通过本地服务控制原生窗口）
@@ -1227,6 +1399,477 @@ async fn api_events(State(state): State<St>, Query(q): Query<HashMap<String, Str
 }
 
 // ---------------------------------------------------------------
+// FFmpeg 自动获取
+// ---------------------------------------------------------------
+// 查找顺序：① 度曲目录自带的 ffmpeg.exe（随包分发的，或之前下载的）
+//          → ② 系统里已有的（PATH、常见安装位置）
+//          → ③ 都没有才提示下载。
+// 自带优先是因为不同构建自带的编码器不同：系统里那份若是个精简版，会缺格式。
+// 下载：在独立线程里用系统自带的 WinHTTP（支持系统代理、断点续传），不弹命令行窗口；
+//       默认从 gyan.dev 下载 7z 版（比 zip 小三分之二），失败自动换 BtbN 的 zip。
+
+/// 一个下载源
+struct Source {
+    id: &'static str,
+    name: &'static str,
+    url: &'static str,
+    /// 压缩包扩展名（下载到 cache/ffmpeg-dl.<ext>，断点续传时接着写）
+    ext: &'static str,
+    size: &'static str,
+}
+
+const SOURCES: [Source; 2] = [
+    // 稳定版的固定别名，每次发版自动指向最新版本
+    Source { id: "gyan", name: "gyan.dev 稳定版", url: "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.7z", ext: "7z", size: "约 35 MB" },
+    Source { id: "btbn", name: "BtbN（GitHub）", url: "https://github.com/BtbN/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-win64-gpl.zip", ext: "zip", size: "约 200 MB" },
+];
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    // Windows 文件名不区分大小写
+    a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+}
+
+/// 探测本机的候选 ffmpeg.exe，自带在前、系统里的在后
+fn find_ffmpeg_candidates(root: &Path) -> Vec<Candidate> {
+    let mut out: Vec<Candidate> = Vec::new();
+    let mut push = |p: PathBuf, s: &'static str| {
+        // scoop / winget 的入口是符号链接，is_file() 会跟随链接判断目标是否存在
+        if p.is_file() && !out.iter().any(|c| same_path(&c.path, &p)) {
+            out.push(Candidate { path: p, source: s });
+        }
+    };
+    let var = |k: &str| std::env::var_os(k).map(PathBuf::from);
+
+    // ① 自带：程序目录；程序目录不可写时，下载的副本会放在用户目录
+    push(root.join("ffmpeg.exe"), "bundled");
+    if let Some(la) = var("LOCALAPPDATA") {
+        push(la.join("DuQV").join("ffmpeg.exe"), "bundled");
+    }
+    // ② PATH 里的
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            push(dir.join("ffmpeg.exe"), "system");
+        }
+    }
+    // ② 常见安装位置（手动解压、scoop、chocolatey、winget）
+    let mut bases = vec![PathBuf::from(r"C:\ffmpeg")];
+    for k in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"] {
+        if let Some(p) = var(k) { bases.push(p.join("ffmpeg")); }
+    }
+    for b in &bases {
+        push(b.join("bin").join("ffmpeg.exe"), "system");
+        push(b.join("ffmpeg.exe"), "system");
+    }
+    if let Some(u) = var("USERPROFILE") {
+        push(u.join("scoop").join("shims").join("ffmpeg.exe"), "system");
+        push(u.join("scoop").join("apps").join("ffmpeg").join("current").join("bin").join("ffmpeg.exe"), "system");
+    }
+    if let Some(p) = var("ProgramData") { push(p.join("chocolatey").join("bin").join("ffmpeg.exe"), "system"); }
+    if let Some(p) = var("ChocolateyInstall") { push(p.join("bin").join("ffmpeg.exe"), "system"); }
+    if let Some(la) = var("LOCALAPPDATA") {
+        let winget = la.join("Microsoft").join("WinGet");
+        push(winget.join("Links").join("ffmpeg.exe"), "system");
+        // winget 的包目录名带版本号，需要遍历
+        if let Ok(rd) = std::fs::read_dir(winget.join("Packages")) {
+            for e in rd.flatten() {
+                if e.file_name().to_string_lossy().to_ascii_lowercase().contains("ffmpeg") {
+                    if let Some(exe) = find_file_recursive(&e.path(), "ffmpeg.exe", 4) { push(exe, "system"); }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 在 dir 下（限 depth 层）找名为 name 的文件
+fn find_file_recursive(dir: &Path, name: &str, depth: u32) -> Option<PathBuf> {
+    let rd = std::fs::read_dir(dir).ok()?;
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            if depth > 0 {
+                if let Some(f) = find_file_recursive(&p, name, depth - 1) { return Some(f); }
+            }
+        } else if e.file_name().to_string_lossy().to_ascii_lowercase() == name {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn dl_update(state: &AppState, f: impl FnOnce(&mut DlProgress)) {
+    if let Ok(mut p) = state.dl.lock() { f(&mut p); }
+}
+
+fn dl_cancelled(state: &AppState) -> bool {
+    state.dl.lock().map(|d| d.cancel.load(Ordering::Relaxed)).unwrap_or(false)
+}
+
+fn dl_snapshot(p: &DlProgress) -> Value {
+    json!({ "active": p.active, "source": p.source, "stage": p.stage, "received": p.received, "total": p.total, "error": p.error })
+}
+
+/// 下载并安装 FFmpeg（在独立线程里跑）。失败自动换下一个源；用户取消则停止。
+fn run_download(state: Arc<AppState>, prefer: String) {
+    let mut order: Vec<&Source> = SOURCES.iter().collect();
+    if let Some(i) = order.iter().position(|s| s.id == prefer) {
+        order.swap(0, i);
+    }
+    let mut success = false;
+    let mut errs: Vec<String> = Vec::new();
+    for src in &order {
+        if dl_cancelled(&state) { break; }
+        let part = state.cache_dir.join(format!("ffmpeg-dl.{}", src.ext));
+        // 上次没下完的接着下（先显示已有大小，让用户看到是续传）
+        let have = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+        dl_update(&state, |d| {
+            d.source = src.id.into();
+            d.received = have;
+            d.total = 0;
+            d.error = None;
+            d.stage = format!("正在连接 {} …（{}）", src.name, src.size);
+        });
+        let work = state.cache_dir.join("ffmpeg-extract");
+        let outcome: Result<(), String> = (|| {
+            http_download(&src.url, &part, &|| dl_cancelled(&state), &|received, total| {
+                dl_update(&state, |d| { d.received = received; d.total = total; d.stage = format!("正在从 {} 下载", src.name); });
+            }).map_err(|e| format!("下载失败：{e}"))?;
+
+            dl_update(&state, |d| d.stage = "正在解压…".into());
+            let _ = std::fs::remove_dir_all(&work);
+            let _ = std::fs::create_dir_all(&work);
+            let exe = extract_ffmpeg(&part, &work)?;
+
+            dl_update(&state, |d| d.stage = "正在校验…".into());
+            verify_ffmpeg(&exe)?;
+
+            dl_update(&state, |d| d.stage = "正在安装…".into());
+            install_ffmpeg(&state.root, &exe).map_err(|e| format!("安装失败：{e}"))
+        })();
+        let _ = std::fs::remove_dir_all(&work);
+        if dl_cancelled(&state) { break; }
+        match outcome {
+            Ok(()) => { success = true; break; }
+            // 记下这个源为什么失败，换下一个源（都失败时把每个源的原因一并列出来）
+            Err(e) => errs.push(format!("{}：{e}", src.name)),
+        }
+    }
+    let last_err = errs.join("；");
+    if success {
+        for s in &SOURCES { let _ = std::fs::remove_file(state.cache_dir.join(format!("ffmpeg-dl.{}", s.ext))); }
+        // 先重新探测、探测完了再报"完成"：界面一看到"完成"就去取格式能力，不能让它拿到旧的空结果。
+        // 新装的 ffmpeg.exe 在候选里排最前（自带优先）。
+        dl_update(&state, |d| d.stage = "正在启用…".into());
+        {
+            let mut e = state.ffmpeg.blocking_lock();
+            e.candidates = find_ffmpeg_candidates(&state.root);
+            e.scanned = false;
+        }
+        tauri::async_runtime::block_on(init_engine(&state));
+    }
+    let cancelled = dl_cancelled(&state);
+    dl_update(&state, |d| {
+        d.active = false;
+        d.stage = if success { "完成".into() } else if cancelled { "已取消".into() } else { "失败".into() };
+        d.error = if success || cancelled { None } else { Some(last_err.clone()) };
+    });
+}
+
+/// 校验下载出来的 ffmpeg.exe 能跑、且带有常见编码器（防止拿到残缺 / 损坏的文件）
+fn verify_ffmpeg(exe: &Path) -> Result<(), String> {
+    let out = run_hidden(exe, &["-hide_banner", "-encoders"]).map_err(|e| format!("下载的 ffmpeg 无法运行：{e}"))?;
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    if !out.status.success() || parse_names(&text).len() < 20 {
+        return Err("下载的 ffmpeg 无法运行或编码器不完整".into());
+    }
+    Ok(())
+}
+
+/// 安装到最终位置。优先装到程序目录（保持便携，与 exe 同目录）；
+/// 程序目录不可写（比如放在 Program Files 下）时装到 %LOCALAPPDATA%\DuQV\。
+fn install_ffmpeg(root: &Path, exe: &Path) -> std::io::Result<()> {
+    let writable = |dir: &Path| {
+        let probe = dir.join(".duqv-write-test");
+        let ok = std::fs::write(&probe, b"").is_ok();
+        let _ = std::fs::remove_file(&probe);
+        ok
+    };
+    let dir = if writable(root) {
+        root.to_path_buf()
+    } else {
+        match std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            Some(la) => {
+                let d = la.join("DuQV");
+                std::fs::create_dir_all(&d)?;
+                d
+            }
+            // 用户目录环境变量都没有：交回错误
+            None => return Err(io_err("程序目录不可写")),
+        }
+    };
+    let final_path = dir.join("ffmpeg.exe");
+    let old = dir.join("ffmpeg.exe.old");
+    // Windows 上 rename 不能覆盖已存在的文件：先把旧的挪开，新的失败再挪回来
+    let had_old = final_path.exists();
+    if had_old {
+        let _ = std::fs::remove_file(&old);
+        std::fs::rename(&final_path, &old)?;
+    }
+    let moved = move_file(exe, &final_path);
+    if let Err(e) = moved {
+        if had_old { let _ = std::fs::rename(&old, &final_path); }
+        return Err(e);
+    }
+    let _ = std::fs::remove_file(&old);
+    Ok(())
+}
+
+/// 移动文件：同盘 rename，跨盘（缓存目录与安装目录在不同盘）退化为复制 + 删除
+fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    if std::fs::rename(from, to).is_ok() { return Ok(()); }
+    std::fs::copy(from, to).map(|_| ()).and_then(|_| std::fs::remove_file(from))
+}
+
+/// 从压缩包里只取出 ffmpeg.exe，返回解压出来的文件路径。
+/// 用 Windows 自带的 tar.exe（bsdtar，Win10 1803 起都有）——它认 7z 和 zip；
+/// 没有它或读不了时退回 PowerShell 的 Expand-Archive（只认 zip）。
+/// 压缩包里的顶层目录名带版本号（如 ffmpeg-9.1-essentials_build/），所以先列目录再按条目名解压。
+fn extract_ffmpeg(archive: &Path, work: &Path) -> Result<PathBuf, String> {
+    let a = archive.to_string_lossy().into_owned();
+    let w = work.to_string_lossy().into_owned();
+    let tar = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .map(|r| r.join("System32").join("tar.exe"))
+        .filter(|p| p.is_file());
+    if let Some(tar) = tar {
+        if let Ok(list) = run_hidden(&tar, &["-tf", &a]) {
+            // 取路径最短的 ffmpeg.exe 条目
+            let text = String::from_utf8_lossy(&list.stdout).into_owned();
+            let entry = text.lines()
+                .map(str::trim)
+                .filter(|l| l.ends_with("ffmpeg.exe"))
+                .min_by_key(|l| l.len());
+            if let Some(entry) = entry {
+                let ok = run_hidden(&tar, &["-xf", &a, "-C", &w, entry]).map(|o| o.status.success()).unwrap_or(false);
+                let p = work.join(entry);
+                if ok && p.is_file() { return Ok(p); }
+            }
+        }
+    }
+    // 回退：PowerShell 解压整个压缩包（慢一些，但系统一定有；只认 zip）
+    let ps = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .map(|r| r.join("System32").join("WindowsPowerShell").join("v1.0").join("powershell.exe"))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("powershell.exe"));
+    let cmd = format!("Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force", a.replace('\'', "''"), w.replace('\'', "''"));
+    let out = run_hidden(&ps, &["-NoProfile", "-NonInteractive", "-Command", &cmd]).map_err(|e| format!("无法启动 PowerShell：{e}"))?;
+    if !out.status.success() { return Err("PowerShell 也无法解压".into()); }
+    find_file_recursive(work, "ffmpeg.exe", 4).ok_or_else(|| "压缩包里找不到 ffmpeg.exe".into())
+}
+
+/// 启动一个控制台程序并等它结束，不弹出命令行窗口，收集标准输出
+fn run_hidden(prog: &Path, args: &[&str]) -> std::io::Result<std::process::Output> {
+    let mut cmd = std::process::Command::new(prog);
+    hide_console_std(&mut cmd);
+    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::null()).output()
+}
+
+// WinHTTP 常见错误码 → 给人看的说明
+#[cfg(windows)]
+fn winhttp_hint(code: i32) -> Option<&'static str> {
+    Some(match code {
+        12002 => "连接超时（网络不稳定，或该下载源当前访问不了）",
+        12007 => "域名解析失败（检查网络是否正常，或 DNS / 代理设置）",
+        12029 => "无法连接到服务器（检查网络，或代理 / VPN 是否可用）",
+        12030 => "连接被中断（网络不稳定，可以重试，会接着上次继续下载）",
+        12037 | 12038 | 12045 | 12169 | 12175 => "证书校验失败（检查系统时间是否正确，或是否有软件在拦截 HTTPS）",
+        12044 => "服务器要求客户端证书",
+        _ => return None,
+    })
+}
+
+// WinHTTP 下载（Windows 自带的 HTTP 客户端，支持 HTTPS、断点续传）。
+// 用它的原因：不引入第三方网络库（exe 体积不增加）。
+// 代理：环境变量里有配置就用环境变量，否则跟随系统代理设置（老系统跟随不了则直连）。
+#[cfg(windows)]
+fn http_download(url: &str, dest: &Path, cancelled: &dyn Fn() -> bool, progress: &dyn Fn(u64, u64)) -> std::io::Result<()> {
+    use std::ffi::c_void;
+    use std::ptr::{null, null_mut};
+
+    type H = *mut c_void;
+    const ACCESS_DEFAULT_PROXY: u32 = 0;
+    // 跟随系统代理设置（Windows 设置 / 浏览器里配的那个，Clash 等工具开代理时靠它）
+    const ACCESS_AUTOMATIC_PROXY: u32 = 4;
+    const ACCESS_NAMED_PROXY: u32 = 3;
+    const FLAG_SECURE: u32 = 0x0080_0000;
+    const QUERY_CONTENT_LENGTH: u32 = 5;
+    const QUERY_STATUS_CODE: u32 = 19;
+    const QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
+
+    #[repr(C)]
+    struct UrlComponents {
+        struct_size: u32,
+        scheme: *mut u16,
+        scheme_len: u32,
+        n_scheme: i32,
+        host: *mut u16,
+        host_len: u32,
+        port: u16,
+        user: *mut u16,
+        user_len: u32,
+        password: *mut u16,
+        password_len: u32,
+        path: *mut u16,
+        path_len: u32,
+        extra: *mut u16,
+        extra_len: u32,
+    }
+
+    #[link(name = "winhttp")]
+    extern "system" {
+        fn WinHttpOpen(agent: *const u16, access: u32, proxy: *const u16, bypass: *const u16, flags: u32) -> H;
+        fn WinHttpSetTimeouts(h: H, resolve: i32, connect: i32, send: i32, receive: i32) -> i32;
+        fn WinHttpCrackUrl(url: *const u16, len: u32, flags: u32, parts: *mut UrlComponents) -> i32;
+        fn WinHttpConnect(session: H, host: *const u16, port: u16, reserved: u32) -> H;
+        fn WinHttpOpenRequest(conn: H, verb: *const u16, object: *const u16, version: *const u16, referrer: *const u16, accept: *const *const u16, flags: u32) -> H;
+        fn WinHttpSendRequest(req: H, headers: *const u16, headers_len: u32, optional: *mut c_void, optional_len: u32, total: u32, context: usize) -> i32;
+        fn WinHttpReceiveResponse(req: H, reserved: *mut c_void) -> i32;
+        fn WinHttpQueryHeaders(req: H, level: u32, name: *const u16, buffer: *mut c_void, len: *mut u32, index: *mut u32) -> i32;
+        fn WinHttpReadData(req: H, buffer: *mut c_void, to_read: u32, read: *mut u32) -> i32;
+        fn WinHttpCloseHandle(h: H) -> i32;
+    }
+
+    struct Own(H);
+    impl Drop for Own {
+        fn drop(&mut self) { unsafe { WinHttpCloseHandle(self.0); } }
+    }
+    fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() }
+    // 哪一步失败直接写进错误信息（用户看到的不再只是一个错误码）
+    fn step_err(step: &str) -> std::io::Error {
+        let e = std::io::Error::last_os_error();
+        let msg = match e.raw_os_error() {
+            None => step.to_string(),
+            // WinHTTP 的错误码系统没有自带文字说明，常见的几种翻译成人话
+            Some(c) => match winhttp_hint(c) {
+                Some(h) => format!("{step}：{h}"),
+                None => format!("{step}（{e}）"),
+            },
+        };
+        std::io::Error::new(e.kind(), msg)
+    }
+    macro_rules! try_step {
+        ($r:expr, $step:expr) => { if $r == 0 { return Err(step_err($step)); } };
+    }
+    let p = |v: &[u16]| if v.is_empty() { null() } else { v.as_ptr() };
+
+    // 代理：优先用环境变量里显式配置的，否则跟随系统代理设置（跟随不了再退到直连）
+    let env_proxy = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy"].iter()
+        .find_map(|k| std::env::var(k).ok())
+        .filter(|s| !s.is_empty());
+    let (access, proxy, bypass) = match env_proxy {
+        Some(u) => {
+            // "http://host:port[/]" → "http=host:port;https=host:port"（WinHTTP 命名代理的写法）
+            let hp = u.split("://").nth(1).unwrap_or(u.as_str()).trim_end_matches('/').to_string();
+            (ACCESS_NAMED_PROXY, wide(&format!("http={hp};https={hp}")), wide("<local>"))
+        }
+        None => (ACCESS_AUTOMATIC_PROXY, Vec::new(), Vec::new()),
+    };
+
+    let wurl = wide(url);
+    // 注意：WinHttpCrackUrl 在指针为空时并不会把"所需长度"填回来（实测各长度都是 0），
+    // 所以要先按整条 URL 的长度分配缓冲，一次调用直接拿到内容。
+    let cap = wurl.len() as u32 - 1; // 各段的缓冲区可容纳字符数（不含结尾 0）
+    let mut host = vec![0u16; wurl.len()];
+    let mut path = vec![0u16; wurl.len()];
+    let mut extra = vec![0u16; wurl.len()];
+    let mut parts = UrlComponents {
+        struct_size: std::mem::size_of::<UrlComponents>() as u32,
+        scheme: null_mut(), scheme_len: 0, n_scheme: 0,
+        host: host.as_mut_ptr(), host_len: cap, port: 0,
+        user: null_mut(), user_len: 0,
+        password: null_mut(), password_len: 0,
+        path: path.as_mut_ptr(), path_len: cap,
+        extra: extra.as_mut_ptr(), extra_len: cap,
+    };
+    unsafe {
+    try_step!(WinHttpCrackUrl(wurl.as_ptr(), 0, 0, &mut parts), "下载地址无法解析");
+    let to_s = |v: &[u16]| String::from_utf16_lossy(&v[..v.iter().position(|&c| c == 0).unwrap_or(v.len())]);
+    let object = wide(&format!("{}{}", to_s(&path), to_s(&extra)));
+    let port = parts.port;
+    let secure = parts.n_scheme == 2; // INTERNET_SCHEME_HTTPS
+
+    let agent = wide("DuQV/0.1");
+    let mut session = Own(WinHttpOpen(agent.as_ptr(), access, p(&proxy), p(&bypass), 0));
+    // 老系统不认 AUTOMATIC：退到默认方式再试一次
+    if session.0.is_null() && access == ACCESS_AUTOMATIC_PROXY {
+        session = Own(WinHttpOpen(agent.as_ptr(), ACCESS_DEFAULT_PROXY, null(), null(), 0));
+    }
+    if session.0.is_null() { return Err(step_err("无法初始化网络组件")); }
+    // 解析 10 秒 / 连接 15 秒 / 发送 30 秒 / 接收 60 秒（接收超时按"单次读"计：长时间没有新数据才算卡死）
+    WinHttpSetTimeouts(session.0, 10_000, 15_000, 30_000, 60_000);
+    let conn = Own(WinHttpConnect(session.0, host.as_ptr(), port, 0));
+    if conn.0.is_null() { return Err(step_err("无法建立连接")); }
+    let verb = wide("GET");
+    let req = Own(WinHttpOpenRequest(conn.0, verb.as_ptr(), object.as_ptr(), null(), null(), null(), if secure { FLAG_SECURE } else { 0 }));
+    if req.0.is_null() { return Err(step_err("无法创建请求")); }
+
+    // 断点续传：已有未下完的文件时请求剩余部分
+    let resume = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
+    let range = if resume > 0 { wide(&format!("Range: bytes={resume}-\r\n")) } else { Vec::new() };
+    try_step!(WinHttpSendRequest(req.0, p(&range), range.len().saturating_sub(1) as u32, null_mut(), 0, 0, 0), "发送请求失败");
+    try_step!(WinHttpReceiveResponse(req.0, null_mut()), "连接超时或被拒绝");
+
+    let mut status: u32 = 0;
+    let mut n: u32 = 4;
+    WinHttpQueryHeaders(req.0, QUERY_STATUS_CODE | QUERY_FLAG_NUMBER, null(), &mut status as *mut u32 as *mut c_void, &mut n, null_mut());
+    let mut len32: u32 = 0;
+    n = 4;
+    WinHttpQueryHeaders(req.0, QUERY_CONTENT_LENGTH | QUERY_FLAG_NUMBER, null(), &mut len32 as *mut u32 as *mut c_void, &mut n, null_mut());
+
+    // 缓存文件写不进去（多为缓存目录不可写）
+    let open = |append: bool| std::fs::OpenOptions::new().append(append).create(!append).write(!append).truncate(!append).open(dest)
+        .map_err(|e| io_err(&format!("无法写入缓存目录 {}：{e}", dest.display())));
+    let (mut file, mut received, total) = match status {
+        // 续传成功：接着已有文件往后写
+        206 => {
+            let f = open(true)?;
+            (f, resume, resume + len32 as u64)
+        }
+        // 服务器不支持续传（或本地没有未下完的文件）：从头下
+        200 => {
+            let f = open(false)?;
+            (f, 0u64, len32 as u64)
+        }
+        // 本地的未下完文件比完整文件还长：删掉重来
+        416 if resume > 0 => {
+            let _ = std::fs::remove_file(dest);
+            return http_download(url, dest, cancelled, progress);
+        }
+        s => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("服务器返回 HTTP {s}"))),
+    };
+    progress(received, total);
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        if cancelled() { return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "已取消")); }
+        let mut got: u32 = 0;
+        try_step!(WinHttpReadData(req.0, buf.as_mut_ptr() as *mut c_void, buf.len() as u32, &mut got), "读取数据失败");
+        if got == 0 { break; }
+        file.write_all(&buf[..got as usize])?;
+        received += got as u64;
+        progress(received, total);
+    }
+    file.flush()?;
+    Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn http_download(_url: &str, _dest: &Path, _cancelled: &dyn Fn() -> bool, _progress: &dyn Fn(u64, u64)) -> std::io::Result<()> {
+    Err(io_err("仅支持 Windows"))
+}
+
+// ---------------------------------------------------------------
 // 服务启动
 // ---------------------------------------------------------------
 pub fn serve(state: Arc<AppState>) -> std::io::Result<u16> {
@@ -1242,7 +1885,7 @@ pub fn serve(state: Arc<AppState>) -> std::io::Result<u16> {
     let www = state.www.clone();
     let caps_state = state.clone();
     tauri::async_runtime::spawn(async move {
-        detect_caps(&caps_state).await;
+        init_engine(&caps_state).await;
     });
 
     let app = Router::new()
@@ -1260,6 +1903,11 @@ pub fn serve(state: Arc<AppState>) -> std::io::Result<u16> {
         .route("/api/discard", get(api_discard))
         .route("/api/events", get(api_events))
         .route("/api/window", get(api_window))
+        .route("/api/engine", get(api_engine))
+        .route("/api/engine/download", post(api_engine_download))
+        .route("/api/engine/progress", get(api_engine_progress))
+        .route("/api/engine/cancel", post(api_engine_cancel))
+        .route("/api/engine/scan", post(api_engine_scan))
         .fallback_service(ServeDir::new(&www))
         .with_state(state);
 

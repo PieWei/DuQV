@@ -2,7 +2,7 @@
 // 1. 单实例检查：已有度曲在运行 → 把命令行里的文件交给它，本进程直接退出
 // 2. 启动本地 HTTP 服务（axum，仅监听 127.0.0.1）
 // 3. 创建无边框原生窗口（decorations: false），加载本地服务页面
-// 4. ffmpeg 外置（exe 同目录），数据只写 DuQV/data、DuQV/cache
+// 4. ffmpeg 自动获取：先用自带的，没有再找系统里已有的，都没有才下载（见 server.rs）
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -46,18 +46,19 @@ fn main() {
             // 启动本地服务，同步拿到端口（阻塞仅在此处，毫秒级）
             let port = server::serve(state.clone())
                 .map_err(|e| format!("本地服务启动失败: {e}"))?;
-            // shell=tauri 标记告诉前端这是 Tauri 无边框环境（显示自定义标题栏）
+            // shell=tauri 标记告诉前端这是 Tauri 无边框环境（页内标题栏显示窗口按钮）
             let base = format!("http://127.0.0.1:{port}/?shell=tauri");
 
-            // 创建无边框窗口（自定义标题栏由前端绘制）
+            // 创建无边框窗口（标题栏由前端页面自己画：一行，左边 logo、右边窗口按钮）。
+            // 默认尺寸按"左右两栏一屏放完、不出滚动条"取的。
             let win = WebviewWindowBuilder::new(
                 app,
                 "main",
                 WebviewUrl::External(base.parse().expect("invalid url")),
             )
             .title("度曲")
-            .inner_size(1120.0, 840.0)
-            .min_inner_size(900.0, 640.0)
+            .inner_size(1060.0, 720.0)
+            .min_inner_size(880.0, 600.0)
             .resizable(true)
             .decorations(false)
             // 关闭 Tauri 原生拖放拦截器：否则 Windows 上网页的 HTML5 drop 事件不会触发，
